@@ -2,13 +2,16 @@
 Flask backend API for the 20 Questions Face Guessing Game.
 Provides REST API endpoints for the game logic.
 """
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, session
 from flask_cors import CORS
 import torch
 import base64
 from io import BytesIO
 from PIL import Image
 from typing import Optional, Dict, List
+import secrets
+import time
+import threading
 
 from flextok.flextok_wrapper import FlexTok
 from flextok.utils.demo import denormalize
@@ -32,11 +35,16 @@ import torch._dynamo
 torch._dynamo.config.cache_size_limit = 20  # Increase from default 8 to 13
 
 app = Flask(__name__, static_folder='static', static_url_path='')
-CORS(app)  # Enable CORS for frontend-backend communication
+CORS(app, supports_credentials=True)  # Enable CORS for frontend-backend communication
+
+# Configure session
+app.secret_key = secrets.token_hex(32)  # Generate a secure random key
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
 
 
 class GameState:
-    """Singleton game state manager."""
+    """Game state manager for a single user session."""
 
     def __init__(self):
         self.flextok_model: Optional[FlexTok] = None
@@ -177,8 +185,72 @@ class GameState:
         return chosen_image_pil, rejected_images
 
 
-# Global game state
-game_state = GameState()
+# Dictionary to store game states per session
+game_states: Dict[str, GameState] = {}
+# Track last activity time for each session
+session_last_activity: Dict[str, float] = {}
+# Lock for thread-safe access to game states
+game_states_lock = threading.Lock()
+
+# Configuration
+SESSION_TIMEOUT_SECONDS = 3600  # 1 hour of inactivity
+MAX_CONCURRENT_SESSIONS = 100  # Maximum number of concurrent sessions
+CLEANUP_INTERVAL_SECONDS = 300  # Run cleanup every 5 minutes
+
+
+def cleanup_stale_sessions():
+    """Remove inactive sessions to free memory."""
+    current_time = time.time()
+    with game_states_lock:
+        stale_sessions = [
+            session_id for session_id, last_active in session_last_activity.items()
+            if current_time - last_active > SESSION_TIMEOUT_SECONDS
+        ]
+
+        for session_id in stale_sessions:
+            if session_id in game_states:
+                print(f"Cleaning up stale session: {session_id}")
+                del game_states[session_id]
+                del session_last_activity[session_id]
+
+        if stale_sessions:
+            print(f"Cleaned up {len(stale_sessions)} stale session(s). Active sessions: {len(game_states)}")
+
+
+def cleanup_task():
+    """Background task to periodically clean up stale sessions."""
+    while True:
+        time.sleep(CLEANUP_INTERVAL_SECONDS)
+        cleanup_stale_sessions()
+
+
+def get_game_state() -> GameState:
+    """Get or create a game state for the current session."""
+    # Get or create session ID
+    if 'session_id' not in session:
+        session['session_id'] = secrets.token_hex(16)
+
+    session_id = session['session_id']
+
+    with game_states_lock:
+        # Update last activity time
+        session_last_activity[session_id] = time.time()
+
+        # Check if we've hit max concurrent sessions
+        if session_id not in game_states and len(game_states) >= MAX_CONCURRENT_SESSIONS:
+            # Try to clean up stale sessions first
+            cleanup_stale_sessions()
+
+            # If still at max, raise an error
+            if len(game_states) >= MAX_CONCURRENT_SESSIONS:
+                raise RuntimeError(f"Maximum concurrent sessions ({MAX_CONCURRENT_SESSIONS}) reached. Please try again later.")
+
+        # Create game state if it doesn't exist for this session
+        if session_id not in game_states:
+            print(f"Creating new session: {session_id}. Total active: {len(game_states) + 1}")
+            game_states[session_id] = GameState()
+
+        return game_states[session_id]
 
 
 def image_to_base64(img: Image.Image) -> str:
@@ -201,6 +273,9 @@ def index():
 def init_game():
     """Initialize the model and start a new game."""
     try:
+        # Get game state for this session
+        game_state = get_game_state()
+
         # Initialize model if needed
         data = request.json
         dataset_type = data.get('dataset_type', 'celeba')  # 'celeba' or 'synth_faces'
@@ -240,6 +315,9 @@ def init_game():
 def make_choice():
     """Process user's choice and get next question."""
     try:
+        # Get game state for this session
+        game_state = get_game_state()
+
         data = request.json
         choice_idx = data.get('choice')  # Integer index (0, 1, 2, ...)
 
@@ -286,6 +364,9 @@ def make_choice():
 def end_game():
     """End the game early and return the final image based on current progress."""
     try:
+        # Get game state for this session
+        game_state = get_game_state()
+
         if not game_state.initialized:
             return jsonify({"error": "Game not initialized"}), 400
 
@@ -317,6 +398,9 @@ def end_game():
 @app.route('/api/status', methods=['GET'])
 def get_status():
     """Get current game status."""
+    # Get game state for this session
+    game_state = get_game_state()
+
     return jsonify({
         "initialized": game_state.initialized,
         "current_question": game_state.current_question,
@@ -326,5 +410,33 @@ def get_status():
     })
 
 
+@app.route('/api/server-stats', methods=['GET'])
+def get_server_stats():
+    """Get server statistics (active sessions, etc.)."""
+    with game_states_lock:
+        active_sessions = len(game_states)
+        oldest_session_age = None
+        if session_last_activity:
+            oldest_time = min(session_last_activity.values())
+            oldest_session_age = int(time.time() - oldest_time)
+
+    return jsonify({
+        "active_sessions": active_sessions,
+        "max_sessions": MAX_CONCURRENT_SESSIONS,
+        "session_timeout_seconds": SESSION_TIMEOUT_SECONDS,
+        "oldest_session_age_seconds": oldest_session_age
+    })
+
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    # Start background cleanup task
+    cleanup_thread = threading.Thread(target=cleanup_task, daemon=True)
+    cleanup_thread.start()
+    print(f"Started session cleanup task (runs every {CLEANUP_INTERVAL_SECONDS}s, timeout: {SESSION_TIMEOUT_SECONDS}s)")
+
+    # For production, use a proper WSGI server like gunicorn
+    # Example: gunicorn -w 4 -b 0.0.0.0:5000 app:app
+    import os
+    port = int(os.environ.get('PORT', 5000))
+    debug = os.environ.get('DEBUG', 'False').lower() == 'true'
+    app.run(host='0.0.0.0', port=port, debug=debug)

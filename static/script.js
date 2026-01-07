@@ -1,5 +1,5 @@
-// API base URL
-const API_URL = 'http://127.0.0.1:5000/api';
+// API base URL - dynamically set based on current hostname
+const API_URL = `${window.location.protocol}//${window.location.host}/api`;
 
 // Game state
 let currentQuestion = 0;
@@ -99,6 +99,7 @@ async function startGame(datasetType, numOptions) {
         const response = await fetch(`${API_URL}/init`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',  // Enable session cookies
             body: JSON.stringify({
                 dataset_type: datasetType,  // Change to 'synth_faces' for synthetic faces
                 num_options: numOptions          // Change to 2, 4, or 8 based on desired options per question
@@ -147,6 +148,7 @@ async function chooseOption(choiceIndex) {
         const response = await fetch(`${API_URL}/choose`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',  // Enable session cookies
             body: JSON.stringify({ choice: choiceIndex })
         });
 
@@ -225,7 +227,8 @@ async function endGame() {
 
         const response = await fetch(`${API_URL}/end`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' }
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include'  // Enable session cookies
         });
 
         if (!response.ok) {
